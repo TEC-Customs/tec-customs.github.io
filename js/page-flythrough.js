@@ -632,8 +632,8 @@
       cam.z + cam.nz * hover
     );
     // The sheet is viewed from the side that presents the page rotated 180°,
-// so the camera rolls with it and the type reads upright.
-camera.up.set(0, -1, 0);
+    // so the camera rolls with it and the type reads upright.
+    camera.up.set(0, -1, 0);
     scratch.look.set(
       look.nx * hover * TUNE.lookLift,
       look.y + look.ny * hover * TUNE.lookLift,
@@ -645,8 +645,8 @@ camera.up.set(0, -1, 0);
 
   function renderFrame(now) {
     if (!running) return;
-    var dt = Math.min(0.05, (now - lastFrame) / 1000);
-    if (!lastFrame) dt = 0.016;
+    var raw = lastFrame ? (now - lastFrame) / 1000 : 0.016;
+    var dt = Math.min(0.05, raw);
     lastFrame = now;
     if (dt > 0.0001) {
       var k = 1 - Math.exp(-14 * dt);
@@ -657,7 +657,7 @@ camera.up.set(0, -1, 0);
     renderer.render(scene, camera);
     if (monitorFrom && now > monitorFrom) {
       frameCount++;
-      if (dt > 0.05) slowFrames++;
+      if (raw > 0.05) slowFrames++;
       else slowFrames = Math.max(0, slowFrames - 1);
       if (slowFrames > 24) {
         blocked = true;
@@ -997,6 +997,13 @@ camera.up.set(0, -1, 0);
   function onResize() {
     if (!renderer) return;
     resizeRenderer();
+    // setSize clears the drawing buffer. Paint again immediately, including
+    // when the width change is too small to rebuild the page texture.
+    if (isOn()) {
+      placeCamera(current);
+      renderer.render(scene, camera);
+      kick();
+    }
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(function () {
       if (Math.abs(window.innerWidth - builtWidth) < 80) return;
