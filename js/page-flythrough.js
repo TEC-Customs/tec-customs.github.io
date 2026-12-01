@@ -1,12 +1,12 @@
 /**
  * Scroll-linked 3D flythrough for the TEC Customs homepage.
  *
- * The live page (without the top nav) is rasterized onto a concave sheet:
- * a floor that recedes toward a vanishing point at the top of the screen, with
- * the near end curling up toward the camera like a quarter-pipe. Scrolling
- * slides that sheet so the section you are on stays large at the bottom and
- * sections you have passed recede into the distance. The real header stays a
- * flat bar above the scene.
+ * The live page (without the top nav) is rasterized onto one smooth sheet.
+ * The bottom of the screen is a flat page facing the camera. Above that, the
+ * sheet bends back and away, narrowing toward a vanishing point at the top.
+ * Scrolling carries content off the flat area, up the curve, and into the
+ * distance; new content enters from the bottom. The real header stays a flat
+ * bar above the scene.
  *
  * The normal flat page is used when:
  *   - the visitor prefers reduced motion
@@ -28,18 +28,13 @@
   var FONT_URL = "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/fonts/helvetiker_bold.typeface.json";
   var STORE_KEY = "tec-fly";
 
-  // Fixed road in front of a camera pitched about 40 degrees down.
-  // s = 0 is the far end (top of the screen). s = 1 is the near lip (bottom).
+  // s = 0 is the bottom edge (flat, facing the camera).
+  // s = 1 is the top (bent back, receding to the vanishing point).
   var ROAD = {
-    farZ: -26,
-    flatEndZ: -4.4,
-    flatS: 0.78,
-    pipeR: 2.35,
-    pipeAng: 0.62,
-    width: 12.4,
-    fov: 42,
-    eye: { x: 0, y: 10.4, z: 4.4 },
-    look: { x: 0, y: 0.2, z: -8.2 }
+    fov: 40,
+    camZ: 7.8,
+    flatS: 0.5,
+    width: 9
   };
 
   var root = document.documentElement;
@@ -75,6 +70,7 @@
   var reenterEl = null;
   var statusEl = null;
   var titleGroup = null;
+  var towers = [];
   var fontData = null;
   var sheet = null;
   var view = { far: -0.2, near: 0.2 };
@@ -375,26 +371,59 @@
     return tex;
   }
 
-  // s = 0 far (vanishing point), s = 1 near (curling up toward the camera).
-  // xn = 0 left edge, 1 right edge. Edges rise, so the sheet is concave.
-  function surface(s, xn, widthScale) {
+  // s=0 is the bottom edge. The lower half is one flat plane facing the
+  // camera (constant Z). Above that, screen-height keeps rising while depth
+  // increases, so the sheet leans back and narrows to the top.
+  function surface(s, xn) {
+    var halfV = Math.tan((ROAD.fov * Math.PI / 180) / 2);
+    var depth;
+    var ndc;
     var flat = ROAD.flatS;
-    var y;
-    var z;
     if (s <= flat) {
       var u = s / flat;
-      z = ROAD.farZ + u * (ROAD.flatEndZ - ROAD.farZ);
-      y = 0;
+      ndc = -1.18 + u * 1.18;
+      depth = ROAD.camZ;
     } else {
       var k = (s - flat) / (1 - flat);
-      var a = k * ROAD.pipeAng;
-      y = ROAD.pipeR * (1 - Math.cos(a));
-      z = ROAD.flatEndZ + ROAD.pipeR * Math.sin(a);
+      var slope = 1.18;
+      ndc = slope * k + (0.96 - slope) * k * k;
+      depth = ROAD.camZ + 16 * k * k;
     }
-    var edge = Math.abs(xn - 0.5) * 2;
-    y += edge * edge * (0.04 + 0.7 * s * s * s);
-    var x = (xn - 0.5) * ROAD.width * (widthScale || 1);
-    return { x: x, y: y, z: z };
+    return {
+      x: (xn - 0.5) * ROAD.width,
+      y: halfV * ndc * depth,
+      z: ROAD.camZ - depth
+    };
+  }
+
+  function fitSheetWidth() {
+    if (!camera) return;
+    var dist = Math.max(1, camera.position.z);
+    var vFov = camera.fov * Math.PI / 180;
+    var hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(0.34, camera.aspect));
+    var margin = mobileLayout() ? 0.9 : 0.84;
+    ROAD.width = 2 * dist * Math.tan(hFov / 2) * margin;
+  }
+
+  function refillPositions() {
+    if (!sheet || !sheet.pos) return;
+    var pos = sheet.pos;
+    var segS = sheet.segS;
+    var segX = sheet.segX;
+    var cols = sheet.cols;
+    var y, x, p, vi;
+    for (y = 0; y <= segS; y++) {
+      for (x = 0; x <= segX; x++) {
+        p = surface(sheet.rowS[y], x / segX);
+        vi = (y * cols + x) * 3;
+        pos.array[vi] = p.x;
+        pos.array[vi + 1] = p.y;
+        pos.array[vi + 2] = p.z;
+      }
+    }
+    pos.needsUpdate = true;
+    placeTowers();
+    fitTitle();
   }
 
   function disposeSheet() {
@@ -427,7 +456,7 @@
       s = y / segS;
       rowS[y] = s;
       for (x = 0; x <= segX; x++) {
-        p = surface(s, x / segX, 1);
+        p = surface(s, x / segX);
         vi = (y * cols + x) * 3;
         posArr[vi] = p.x;
         posArr[vi + 1] = p.y;
@@ -436,7 +465,7 @@
     }
     var posAttr = new THREE.BufferAttribute(posArr, 3);
     var maxIndex = segS * segX * 6;
-    sheet = { segS: segS, segX: segX, cols: cols, rowS: rowS, slices: [] };
+    sheet = { segS: segS, segX: segX, cols: cols, rowS: rowS, pos: posAttr, slices: [] };
 
     slices.forEach(function (slice) {
       var h = slice.canvas.height || 1;
@@ -468,16 +497,14 @@
   }
 
   function updateWindow() {
-    var span = mobileLayout() ? 0.14 : 0.22;
+    view.span = mobileLayout() ? 0.2 : 0.28;
     var live = Math.max(1, document.documentElement.scrollHeight - headerH);
     var y = current * maxScroll();
-    var anchor = Math.max(0, y - headerH * 0.15) / live;
-    anchor = Math.min(1, anchor);
-    var sRead = 0.46;
-    var near = anchor + (1 - sRead) * span;
-    view.far = near - span;
-    view.near = near;
-    view.anchor = anchor;
+    view.anchor = Math.min(1, Math.max(0, y / live));
+    // Top of the current view sits where the flat page starts to bend back.
+    view.sRead = 0.58;
+    view.near = docAtS(0);
+    view.far = docAtS(1);
   }
 
   function updateSlices() {
@@ -496,7 +523,7 @@
       var used = 0;
       var y, x, s0, s1, d0, d1, doc, local, vi, a;
       for (y = 0; y <= segS; y++) {
-        doc = far + sheet.rowS[y] * span;
+        doc = docAtS(sheet.rowS[y]);
         local = (doc - data.t0) / Math.max(0.0001, data.t1 - data.t0);
         local = Math.min(1, Math.max(0, local));
         var v = data.vTop + (data.vBot - data.vTop) * local;
@@ -509,17 +536,17 @@
       for (y = 0; y < segS; y++) {
         s0 = sheet.rowS[y];
         s1 = sheet.rowS[y + 1];
-        d0 = far + s0 * span;
-        d1 = far + s1 * span;
+        d0 = docAtS(s0);
+        d1 = docAtS(s1);
         if (Math.max(d0, d1) < data.t0 || Math.min(d0, d1) > data.t1) continue;
         for (x = 0; x < segX; x++) {
           a = y * cols + x;
           arr[used++] = a;
-          arr[used++] = a + cols;
-          arr[used++] = a + 1;
           arr[used++] = a + 1;
           arr[used++] = a + cols;
+          arr[used++] = a + 1;
           arr[used++] = a + cols + 1;
+          arr[used++] = a + cols;
         }
       }
       index.needsUpdate = true;
@@ -528,18 +555,23 @@
   }
 
   function docAtS(s) {
-    return view.far + s * (view.near - view.far);
+    return view.anchor + (view.sRead - s) * view.span;
+  }
+
+  function sAtDoc(docT) {
+    if (!view.span) return -1;
+    return view.sRead - (docT - view.anchor) / view.span;
   }
 
   function addVoid() {
     scene.background = new THREE.Color(0x07080c);
-    scene.fog = new THREE.Fog(0x07080c, 13, 34);
-    var grid = new THREE.GridHelper(96, 48, 0x4d6874, 0x1b2b33);
-    grid.position.y = -0.08;
+    scene.fog = new THREE.Fog(0x07080c, 16, 40);
+    var grid = new THREE.GridHelper(120, 48, 0x4d6874, 0x1b2b33);
+    grid.position.y = -7.2;
     fadeGrid(grid, 0.7);
     scene.add(grid);
-    var fine = new THREE.GridHelper(96, 192, 0x243840, 0x1a2c34);
-    fine.position.y = -0.07;
+    var fine = new THREE.GridHelper(120, 160, 0x243840, 0x1a2c34);
+    fine.position.y = -7.15;
     fadeGrid(fine, 0.28);
     scene.add(fine);
     addScaffolds();
@@ -562,15 +594,29 @@
   }
 
   function addScaffolds() {
-    var spots = [
-      [-8.4, -16, 5.2, 4],
-      [-9.1, -9.5, 7.4, 5],
-      [-7.8, -3.2, 3.6, 3],
-      [8.2, -18, 6.4, 5],
-      [9.0, -11, 4.2, 3],
-      [8.0, -4.5, 8.1, 6]
+    var specs = [
+      [-1, 0.12, 4.4, 4],
+      [-1, 0.42, 6.4, 5],
+      [-1, 0.72, 3.5, 3],
+      [1, 0.18, 5.8, 5],
+      [1, 0.5, 3.6, 3],
+      [1, 0.78, 7.4, 6]
     ];
-    spots.forEach(function (spot) { addTower(spot[0], spot[1], spot[2], spot[3]); });
+    specs.forEach(function (spec) {
+      towers.push({
+        line: addTower(0, 0, spec[2], spec[3]),
+        side: spec[0],
+        along: spec[1]
+      });
+    });
+    placeTowers();
+  }
+
+  function placeTowers() {
+    var gap = mobileLayout() ? Math.max(0.42, ROAD.width * 0.18) : Math.max(1.05, ROAD.width * 0.13);
+    towers.forEach(function (tower) {
+      tower.line.position.set(tower.side * (ROAD.width * 0.5 + gap), -2.4, -tower.along * 16);
+    });
   }
 
   function addTower(x, z, height, floors) {
@@ -607,6 +653,7 @@
     }));
     line.position.set(x, 0, z);
     scene.add(line);
+    return line;
   }
 
   function ensureRenderer() {
@@ -633,10 +680,9 @@
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.setClearColor(0x07080c, 1);
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(ROAD.fov, 1, 0.08, 80);
-    camera.position.set(ROAD.eye.x, ROAD.eye.y, ROAD.eye.z);
+    camera = new THREE.PerspectiveCamera(ROAD.fov, 1, 0.08, 90);
     camera.up.set(0, 1, 0);
-    camera.lookAt(ROAD.look.x, ROAD.look.y, ROAD.look.z);
+    aimCamera();
     raycaster = new THREE.Raycaster();
     addVoid();
     bindCanvas();
@@ -650,8 +696,15 @@
     if (w < 2 || h < 2) return;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, mobileLayout() ? 1.25 : 1.75));
     renderer.setSize(w, h, false);
-    camera.aspect = Math.max(0.4, w / Math.max(1, h));
+    camera.aspect = Math.max(0.34, w / Math.max(1, h));
     camera.updateProjectionMatrix();
+    fitSheetWidth();
+    refillPositions();
+  }
+
+  function aimCamera() {
+    camera.position.set(0, 0, ROAD.camZ);
+    camera.lookAt(0, 0, 0);
   }
 
   function maxScroll() {
@@ -666,7 +719,7 @@
     updateWindow(current);
     updateSlices();
     placeTitle();
-    camera.lookAt(ROAD.look.x, ROAD.look.y, ROAD.look.z);
+    aimCamera();
     renderer.render(scene, camera);
   }
 
@@ -896,12 +949,10 @@
   function projectDoc(docX, docY) {
     if (!camera) return null;
     var docT = docY / cssH;
-    var span = view.near - view.far;
-    if (!span) return null;
-    var s = (docT - view.far) / span;
+    var s = sAtDoc(docT);
     if (s < -0.02 || s > 1.02) return null;
     s = Math.min(1, Math.max(0, s));
-    var p = surface(s, docX / cssW, 1);
+    var p = surface(s, docX / cssW);
     scratch.world.set(p.x, p.y, p.z);
     scratch.dir.copy(scratch.world).sub(camera.position);
     camera.getWorldDirection(scratch.look);
@@ -983,6 +1034,11 @@
     return mesh;
   }
 
+  function fitTitle() {
+    if (!titleGroup || !titleGroup.userData.total) return;
+    titleGroup.scale.setScalar((ROAD.width * 0.58) / titleGroup.userData.total);
+  }
+
   function buildTitle() {
     if (!fontData || titleGroup || !scene) return;
     var tec = makeWord("TEC", 0xf4f1ec, 1);
@@ -995,25 +1051,23 @@
     titleGroup = new THREE.Group();
     titleGroup.add(tec);
     titleGroup.add(customs);
-    var fit = (ROAD.width * 0.46) / total;
-    titleGroup.scale.setScalar(fit);
+    titleGroup.userData.total = total;
     titleGroup.userData.doc = 0.012;
+    fitTitle();
     scene.add(titleGroup);
     placeTitle();
   }
 
   function placeTitle() {
     if (!titleGroup) return;
-    var docT = titleGroup.userData.doc;
-    var span = view.near - view.far;
-    var s = span ? (docT - view.far) / span : -1;
+    var s = sAtDoc(titleGroup.userData.doc);
     if (s < -0.02 || s > 1.05) {
       titleGroup.visible = false;
       return;
     }
     titleGroup.visible = true;
     s = Math.min(1, Math.max(0, s));
-    var p = surface(s, 0.5, 1);
+    var p = surface(s, 0.5);
     titleGroup.position.set(p.x, p.y + 0.04, p.z);
     titleGroup.rotation.set(0, 0, 0);
   }
