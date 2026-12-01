@@ -420,6 +420,55 @@
     return { x: (xn - 0.5) * ROAD.width, y: y, z: z };
   }
 
+  var arcSamples = null;
+  var ARC_N = 256;
+  var sheetArc = 1;
+
+  // Distance along the centerline, so a page pixel covers the same length
+  // on the floor, the bend, and the wall.
+  function rebuildArcTable() {
+    arcSamples = new Float64Array(ARC_N + 1);
+    var prev = surface(0, 0.5);
+    var acc = 0;
+    var i, s, p;
+    arcSamples[0] = 0;
+    for (i = 1; i <= ARC_N; i++) {
+      s = i / ARC_N;
+      p = surface(s, 0.5);
+      acc += Math.hypot(p.x - prev.x, p.y - prev.y, p.z - prev.z);
+      arcSamples[i] = acc;
+      prev = p;
+    }
+    sheetArc = acc || 1;
+  }
+
+  function surfaceSForArcFrac(u) {
+    if (!arcSamples) return Math.min(1, Math.max(0, u));
+    var target = Math.min(1, Math.max(0, u)) * sheetArc;
+    var lo = 0;
+    var hi = ARC_N;
+    var mid;
+    while (lo < hi) {
+      mid = (lo + hi) >> 1;
+      if (arcSamples[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo === 0) return 0;
+    var a0 = arcSamples[lo - 1];
+    var a1 = arcSamples[lo];
+    var t = (target - a0) / Math.max(1e-8, a1 - a0);
+    return ((lo - 1) + Math.min(1, Math.max(0, t))) / ARC_N;
+  }
+
+  function arcFracForS(s) {
+    if (!arcSamples) return Math.min(1, Math.max(0, s));
+    var x = Math.min(1, Math.max(0, s)) * ARC_N;
+    var i = Math.floor(x);
+    if (i >= ARC_N) return 1;
+    var t = x - i;
+    return (arcSamples[i] + (arcSamples[i + 1] - arcSamples[i]) * t) / sheetArc;
+  }
+
   function fitSheetWidth() {
     if (!camera) return;
     var sample = surface(0.08, 0.5);
@@ -484,10 +533,11 @@
     var cols = segX + 1;
     var count = rows * cols;
     var posArr = new Float32Array(count * 3);
+    rebuildArcTable();
     var rowS = new Float32Array(rows);
     var i, y, x, s, p, vi;
     for (y = 0; y <= segS; y++) {
-      s = y / segS;
+      s = surfaceSForArcFrac(y / segS);
       rowS[y] = s;
       for (x = 0; x <= segX; x++) {
         p = surface(s, x / segX);
@@ -553,15 +603,25 @@
   }
 
   function updateWindow() {
-    // One viewport of the page covers the sheet, so one screen of scroll
-    // carries a section from the near floor up onto the wall.
-    var viewH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 800;
-    view.span = Math.min(0.2, Math.max(0.055, viewH / Math.max(1, cssH)));
+    // The top of the wall is above the screen. 0.70 is the arc fraction
+    // that lands on the visible wall, just under the header.
+    var uOrigin = 0.7;
+    var contentArc = sheetArc * uOrigin;
+    var span = 0.12;
+    if (ROAD.width && cssW && cssH) {
+      span = contentArc * cssW / (cssH * ROAD.width);
+    }
+    view.span = Math.min(0.9, Math.max(0.04, span));
+    view.uOrigin = uOrigin;
     view.anchor = Math.min(1, Math.max(0, current));
-    var near0 = 0.4 * view.span;
-    var near1 = 1 + 0.2 * view.span;
-    view.near = near0 + view.anchor * (near1 - near0);
-    view.far = view.near - view.span;
+    // u=0 is the near lip. At rest, doc 0 sits on the visible wall and the
+    // opening of the page runs down the bend onto the near floor.
+    var docAt = function (u) {
+      return view.span * (uOrigin - u) / uOrigin;
+    };
+    var shift = view.anchor * (1 - docAt(0.18));
+    view.near = docAt(0) + shift;
+    view.far = docAt(1) + shift;
     view.sRead = 0;
   }
 
@@ -613,13 +673,14 @@
   }
 
   function docAtS(s) {
-    return view.near - s * (view.near - view.far);
+    var u = arcFracForS(s);
+    return view.near - u * (view.near - view.far);
   }
 
   function sAtDoc(docT) {
     var span = view.near - view.far;
     if (!span) return -1;
-    return (view.near - docT) / span;
+    return surfaceSForArcFrac((view.near - docT) / span);
   }
 
   function addVoid() {
@@ -1055,13 +1116,16 @@
       emissiveIntensity: 0.08
     }));
     mesh.userData.width = box.max.x - box.min.x;
+    mesh.userData.height = box.max.y - box.min.y;
     mesh.raycast = function () {};
     return mesh;
   }
 
   function fitTitle() {
     if (!titleGroup || !titleGroup.userData.total) return;
-    titleGroup.scale.setScalar((ROAD.width * 0.42) / titleGroup.userData.total);
+    var scale = (ROAD.width * 0.7) / titleGroup.userData.total;
+    titleGroup.scale.setScalar(scale);
+    titleGroup.userData.worldH = (titleGroup.userData.cap || 0.7) * scale;
   }
 
   function buildTitle() {
@@ -1077,6 +1141,7 @@
     titleGroup.add(tec);
     titleGroup.add(customs);
     titleGroup.userData.total = total;
+    titleGroup.userData.cap = Math.max(tec.userData.height || 0, customs.userData.height || 0);
     titleGroup.userData.doc = 0;
     fitTitle();
     scene.add(titleGroup);
@@ -1085,8 +1150,8 @@
 
   function placeTitle() {
     if (!titleGroup) return;
-    // Stands on the empty floor just before the page, clear of the hero.
-    var s = sAtDoc(-0.12 * (view.span || 0.1));
+    // Just before the hero, on the visible wall, clear of the heading.
+    var s = sAtDoc(-0.07 * (view.span || 0.1));
     if (s < -0.02 || s > 1.05) {
       titleGroup.visible = false;
       return;
