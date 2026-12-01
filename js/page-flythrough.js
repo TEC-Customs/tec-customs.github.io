@@ -398,12 +398,12 @@
     return tex;
   }
 
-  // s=0 is the near lip (bottom of the screen). The sheet lies on the floor,
-  // then the far end bends up into a nearly vertical wall.
+  // s=0 is the near lip. The floor runs away and narrows, then bends up
+  // into a vertical wall whose sides stay parallel.
   function surface(s, xn) {
-    var zNear = 0.6;
-    var zBend = -8;
-    var flat = 0.64;
+    var zNear = 2.4;
+    var zBend = -1.2;
+    var flat = 0.62;
     var y = 0;
     var z;
     if (s <= flat) {
@@ -411,9 +411,9 @@
       z = zNear + u * (zBend - zNear);
     } else {
       var k = (s - flat) / (1 - flat);
-      var eased = k * k * (3 - 2 * k);
-      var a = eased * Math.PI * 0.46;
-      var radius = 4.6;
+      var eased = Math.pow(k, 0.65);
+      var radius = 5;
+      var a = eased * Math.PI * 0.5;
       y = radius * (1 - Math.cos(a));
       z = zBend - radius * Math.sin(a);
     }
@@ -422,15 +422,16 @@
 
   function fitSheetWidth() {
     if (!camera) return;
-    var sample = surface(0.42, 0.5);
-    var dx = sample.x - camera.position.x;
-    var dy = sample.y - camera.position.y;
-    var dz = sample.z - camera.position.z;
-    var dist = Math.max(1, Math.sqrt(dx * dx + dy * dy + dz * dz));
+    var sample = surface(0.08, 0.5);
+    camera.getWorldDirection(scratch.look);
+    var depth = scratch.look.x * (sample.x - camera.position.x) +
+      scratch.look.y * (sample.y - camera.position.y) +
+      scratch.look.z * (sample.z - camera.position.z);
+    depth = Math.max(0.35, depth);
     var vFov = camera.fov * Math.PI / 180;
     var hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(0.34, camera.aspect));
-    var margin = mobileLayout() ? 0.9 : 0.96;
-    ROAD.width = 2 * dist * Math.tan(hFov / 2) * margin;
+    // The near lip fills the screen width. Perspective narrows the rest.
+    ROAD.width = 2 * depth * Math.tan(hFov / 2) * 1.08;
   }
 
   function refillPositions() {
@@ -462,6 +463,11 @@
       scene.remove(mesh);
     });
     pageMeshes = [];
+    if (sheet && sheet.deck) {
+      scene.remove(sheet.deck);
+      sheet.deck.geometry.dispose();
+      sheet.deck.material.dispose();
+    }
     if (sheet && sheet.rim) {
       scene.remove(sheet.rim);
       sheet.rim.geometry.dispose();
@@ -493,7 +499,25 @@
     }
     var posAttr = new THREE.BufferAttribute(posArr, 3);
     var maxIndex = segS * segX * 6;
-    sheet = { segS: segS, segX: segX, cols: cols, rowS: rowS, pos: posAttr, slices: [] };
+    var deck = new THREE.BufferGeometry();
+    deck.setAttribute("position", posAttr);
+    var deckIndex = [];
+    for (y = 0; y < segS; y++) {
+      for (x = 0; x < segX; x++) {
+        var a = y * cols + x;
+        deckIndex.push(a, a + 1, a + cols, a + 1, a + cols + 1, a + cols);
+      }
+    }
+    deck.setIndex(deckIndex);
+    var deckMesh = new THREE.Mesh(deck, new THREE.MeshBasicMaterial({
+      color: 0x14161c,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      fog: false
+    }));
+    deckMesh.renderOrder = 1;
+    scene.add(deckMesh);
+    sheet = { segS: segS, segX: segX, cols: cols, rowS: rowS, pos: posAttr, slices: [], deck: deckMesh };
 
     slices.forEach(function (slice) {
       var h = slice.canvas.height || 1;
@@ -507,7 +531,10 @@
         map: makeTexture(slice.canvas),
         side: THREE.DoubleSide,
         toneMapped: false,
-        fog: false
+        fog: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
       });
       var mesh = new THREE.Mesh(geo, mat);
       mesh.userData = {
@@ -516,6 +543,7 @@
         vTop: 1 - (slice.bleedTop || 0) / h,
         vBot: (slice.bleedBot || 0) / h
       };
+      mesh.renderOrder = 2;
       scene.add(mesh);
       pageMeshes.push(mesh);
       sheet.slices.push(mesh);
@@ -525,16 +553,14 @@
   }
 
   function updateWindow() {
-    // One section fills the sheet: its top is on the wall, its body is on
-    // the floor. Scrolling carries that section up the wall and brings the
-    // next one in at the bottom. At the end, the last section is on the floor.
-    view.span = mobileLayout() ? 0.18 : 0.22;
+    // One viewport of the page covers the sheet, so one screen of scroll
+    // carries a section from the near floor up onto the wall.
+    var viewH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 800;
+    view.span = Math.min(0.2, Math.max(0.055, viewH / Math.max(1, cssH)));
     view.anchor = Math.min(1, Math.max(0, current));
-    // The last scroll leaves the end of the page on the visible floor,
-    // not past the near lip.
-    var lip = 0.24;
-    var nearEnd = 1 + lip * view.span;
-    view.near = view.span + view.anchor * (nearEnd - view.span);
+    var near0 = 0.4 * view.span;
+    var near1 = 1 + 0.2 * view.span;
+    view.near = near0 + view.anchor * (near1 - near0);
     view.far = view.near - view.span;
     view.sRead = 0;
   }
@@ -713,7 +739,7 @@
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.setClearColor(0x07080c, 1);
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(52, 1, 0.08, 120);
+    camera = new THREE.PerspectiveCamera(64, 1, 0.05, 80);
     camera.up.set(0, 1, 0);
     aimCamera();
     raycaster = new THREE.Raycaster();
@@ -738,8 +764,8 @@
   }
 
   function aimCamera() {
-    camera.position.set(0, 10, 1.6);
-    camera.lookAt(0, -1.4, -8);
+    camera.position.set(0, 3.6, 3.4);
+    camera.lookAt(0, 0.2, -1.2);
   }
 
   function maxScroll() {
@@ -1035,7 +1061,7 @@
 
   function fitTitle() {
     if (!titleGroup || !titleGroup.userData.total) return;
-    titleGroup.scale.setScalar((ROAD.width * 0.58) / titleGroup.userData.total);
+    titleGroup.scale.setScalar((ROAD.width * 0.42) / titleGroup.userData.total);
   }
 
   function buildTitle() {
@@ -1051,7 +1077,7 @@
     titleGroup.add(tec);
     titleGroup.add(customs);
     titleGroup.userData.total = total;
-    titleGroup.userData.doc = 0.045;
+    titleGroup.userData.doc = 0;
     fitTitle();
     scene.add(titleGroup);
     placeTitle();
@@ -1059,7 +1085,8 @@
 
   function placeTitle() {
     if (!titleGroup) return;
-    var s = sAtDoc(titleGroup.userData.doc);
+    // Stands on the empty floor just before the page, clear of the hero.
+    var s = sAtDoc(-0.12 * (view.span || 0.1));
     if (s < -0.02 || s > 1.05) {
       titleGroup.visible = false;
       return;
