@@ -1,12 +1,10 @@
 /**
  * Scroll-linked 3D flythrough for the TEC Customs homepage.
  *
- * The live page (without the top nav) is rasterized onto one smooth sheet.
- * The bottom of the screen is a flat page facing the camera. Above that, the
- * sheet bends back and away, narrowing toward a vanishing point at the top.
- * Scrolling carries content off the flat area, up the curve, and into the
- * distance; new content enters from the bottom. The real header stays a flat
- * bar above the scene.
+ * The live page (without the top nav) lies on a floor seen from above. The
+ * near end is wide at the bottom of the screen. The far end bends up into a
+ * wall and narrows toward the top. Native document scrolling moves the page
+ * along that sheet. The real header stays a flat bar.
  *
  * The normal flat page is used when:
  *   - the visitor prefers reduced motion
@@ -71,6 +69,7 @@
   var statusEl = null;
   var titleGroup = null;
   var towers = [];
+  var spacer = null;
   var fontData = null;
   var sheet = null;
   var view = { far: -0.2, near: 0.2 };
@@ -127,11 +126,14 @@
     var style = document.createElement("style");
     style.id = "fly-style";
     style.textContent = [
-      ".fly-canvas{position:fixed;left:0;right:0;top:0;width:100%;height:100dvh;z-index:80;display:block;opacity:0;visibility:hidden;transition:opacity .45s ease;touch-action:pan-y;}",
-      "html.fly-on .fly-canvas{opacity:1;visibility:visible;top:var(--hh,64px);height:calc(100dvh - var(--hh,64px));}",
-      "html.fly-on header{z-index:85;}",
-      "html.fly-on main,html.fly-on footer{pointer-events:none;}",
-      ".fly-canvas.is-link{cursor:pointer;}",
+      ".fly-canvas{position:fixed;left:0;top:var(--hh,64px);width:100vw;height:calc(100dvh - var(--hh,64px));z-index:80;display:block;opacity:0;visibility:hidden;pointer-events:none;touch-action:pan-y;}",
+      "html.fly-on .fly-canvas{opacity:1;visibility:visible;}",
+      "html.fly-on,html.fly-on body{overflow-x:visible;}",
+      "html.fly-on header{position:fixed;top:0;left:0;right:0;width:100%;z-index:85;}",
+      "html.fly-on main,html.fly-on footer{display:none;}",
+      ".fly-spacer{display:none;width:100%;}",
+      "html.fly-on .fly-spacer{display:block;}",
+      "html.fly-link,html.fly-link body{cursor:pointer;}",
       ".fly-ui{position:fixed;z-index:90;left:16px;bottom:16px;display:none;align-items:center;gap:10px;max-width:calc(100% - 32px);font-family:Inter,system-ui,sans-serif;}",
       "html.fly-on .fly-ui{display:flex;}",
       ".fly-hint{margin:0;color:#ecebe8;background:rgba(11,11,13,.78);border:1px solid rgba(236,235,232,.16);border-radius:999px;padding:8px 12px;font-size:.82rem;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:opacity .35s ease;}",
@@ -177,6 +179,31 @@
       reenterEl.appendChild(again);
       document.body.insertBefore(reenterEl, document.body.firstChild);
     }
+  }
+
+  function ensureSpacer() {
+    if (spacer) return;
+    spacer = document.createElement("div");
+    spacer.className = "fly-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    document.body.appendChild(spacer);
+  }
+
+  function syncSpacer() {
+    ensureSpacer();
+    var viewH = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    spacer.style.height = Math.max(viewH, cssH + viewH - (headerH || 0)) + "px";
+  }
+
+  function layoutCanvas() {
+    if (!canvas) return;
+    var vv = window.visualViewport;
+    var top = headerH || 64;
+    var height = ((vv && vv.height) || window.innerHeight) - top;
+    var width = (vv && vv.width) || window.innerWidth;
+    canvas.style.top = top + "px";
+    canvas.style.height = Math.max(1, height) + "px";
+    canvas.style.width = width + "px";
   }
 
   function showStatus(text) {
@@ -371,37 +398,38 @@
     return tex;
   }
 
-  // s=0 is the bottom edge. The lower half is one flat plane facing the
-  // camera (constant Z). Above that, screen-height keeps rising while depth
-  // increases, so the sheet leans back and narrows to the top.
+  // s=0 is the near lip (bottom of the screen). The sheet lies on the floor,
+  // then the far end bends up into a nearly vertical wall.
   function surface(s, xn) {
-    var halfV = Math.tan((ROAD.fov * Math.PI / 180) / 2);
-    var depth;
-    var ndc;
-    var flat = ROAD.flatS;
+    var zNear = 0.6;
+    var zBend = -8;
+    var flat = 0.64;
+    var y = 0;
+    var z;
     if (s <= flat) {
       var u = s / flat;
-      ndc = -1.18 + u * 1.18;
-      depth = ROAD.camZ;
+      z = zNear + u * (zBend - zNear);
     } else {
       var k = (s - flat) / (1 - flat);
-      var slope = 1.18;
-      ndc = slope * k + (0.96 - slope) * k * k;
-      depth = ROAD.camZ + 16 * k * k;
+      var eased = k * k * (3 - 2 * k);
+      var a = eased * Math.PI * 0.46;
+      var radius = 4.6;
+      y = radius * (1 - Math.cos(a));
+      z = zBend - radius * Math.sin(a);
     }
-    return {
-      x: (xn - 0.5) * ROAD.width,
-      y: halfV * ndc * depth,
-      z: ROAD.camZ - depth
-    };
+    return { x: (xn - 0.5) * ROAD.width, y: y, z: z };
   }
 
   function fitSheetWidth() {
     if (!camera) return;
-    var dist = Math.max(1, camera.position.z);
+    var sample = surface(0.42, 0.5);
+    var dx = sample.x - camera.position.x;
+    var dy = sample.y - camera.position.y;
+    var dz = sample.z - camera.position.z;
+    var dist = Math.max(1, Math.sqrt(dx * dx + dy * dy + dz * dz));
     var vFov = camera.fov * Math.PI / 180;
     var hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(0.34, camera.aspect));
-    var margin = mobileLayout() ? 0.9 : 0.84;
+    var margin = mobileLayout() ? 0.9 : 0.96;
     ROAD.width = 2 * dist * Math.tan(hFov / 2) * margin;
   }
 
@@ -497,14 +525,18 @@
   }
 
   function updateWindow() {
-    view.span = mobileLayout() ? 0.2 : 0.28;
-    var live = Math.max(1, document.documentElement.scrollHeight - headerH);
-    var y = current * maxScroll();
-    view.anchor = Math.min(1, Math.max(0, y / live));
-    // Top of the current view sits where the flat page starts to bend back.
-    view.sRead = 0.58;
-    view.near = docAtS(0);
-    view.far = docAtS(1);
+    // One section fills the sheet: its top is on the wall, its body is on
+    // the floor. Scrolling carries that section up the wall and brings the
+    // next one in at the bottom. At the end, the last section is on the floor.
+    view.span = mobileLayout() ? 0.18 : 0.22;
+    view.anchor = Math.min(1, Math.max(0, current));
+    // The last scroll leaves the end of the page on the visible floor,
+    // not past the near lip.
+    var lip = 0.24;
+    var nearEnd = 1 + lip * view.span;
+    view.near = view.span + view.anchor * (nearEnd - view.span);
+    view.far = view.near - view.span;
+    view.sRead = 0;
   }
 
   function updateSlices() {
@@ -555,23 +587,24 @@
   }
 
   function docAtS(s) {
-    return view.anchor + (view.sRead - s) * view.span;
+    return view.near - s * (view.near - view.far);
   }
 
   function sAtDoc(docT) {
-    if (!view.span) return -1;
-    return view.sRead - (docT - view.anchor) / view.span;
+    var span = view.near - view.far;
+    if (!span) return -1;
+    return (view.near - docT) / span;
   }
 
   function addVoid() {
     scene.background = new THREE.Color(0x07080c);
     scene.fog = new THREE.Fog(0x07080c, 16, 40);
     var grid = new THREE.GridHelper(120, 48, 0x4d6874, 0x1b2b33);
-    grid.position.y = -7.2;
+    grid.position.y = -0.05;
     fadeGrid(grid, 0.7);
     scene.add(grid);
     var fine = new THREE.GridHelper(120, 160, 0x243840, 0x1a2c34);
-    fine.position.y = -7.15;
+    fine.position.y = -0.04;
     fadeGrid(fine, 0.28);
     scene.add(fine);
     addScaffolds();
@@ -615,7 +648,7 @@
   function placeTowers() {
     var gap = mobileLayout() ? Math.max(0.42, ROAD.width * 0.18) : Math.max(1.05, ROAD.width * 0.13);
     towers.forEach(function (tower) {
-      tower.line.position.set(tower.side * (ROAD.width * 0.5 + gap), -2.4, -tower.along * 16);
+      tower.line.position.set(tower.side * (ROAD.width * 0.5 + gap), 0, 0.4 - tower.along * 14);
     });
   }
 
@@ -680,7 +713,7 @@
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.setClearColor(0x07080c, 1);
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(ROAD.fov, 1, 0.08, 90);
+    camera = new THREE.PerspectiveCamera(52, 1, 0.08, 120);
     camera.up.set(0, 1, 0);
     aimCamera();
     raycaster = new THREE.Raycaster();
@@ -691,6 +724,8 @@
 
   function resizeRenderer() {
     if (!renderer || !canvas) return;
+    layoutCanvas();
+    if (isOn()) syncSpacer();
     var w = canvas.clientWidth || window.innerWidth;
     var h = canvas.clientHeight || window.innerHeight;
     if (w < 2 || h < 2) return;
@@ -703,8 +738,8 @@
   }
 
   function aimCamera() {
-    camera.position.set(0, 0, ROAD.camZ);
-    camera.lookAt(0, 0, 0);
+    camera.position.set(0, 10, 1.6);
+    camera.lookAt(0, -1.4, -8);
   }
 
   function maxScroll() {
@@ -871,7 +906,15 @@
       if (href.charAt(0) === "#") {
         var id = decodeURIComponent(href.slice(1));
         var targetEl = document.getElementById(id);
-        if (targetEl) targetEl.scrollIntoView({ behavior: "auto", block: "start" });
+        var docT = 0;
+        var bi;
+        for (bi = 0; bi < hitBoxes.length; bi++) {
+          if (hitBoxes[bi].el === link || (targetEl && (hitBoxes[bi].el === targetEl || targetEl.contains(hitBoxes[bi].el)))) {
+            docT = (hitBoxes[bi].top + hitBoxes[bi].height * 0.25) / Math.max(1, cssH);
+            break;
+          }
+        }
+        window.scrollTo(0, Math.min(1, Math.max(0, docT)) * maxScroll());
         if (history.pushState) history.pushState(null, "", href);
         return;
       }
@@ -883,61 +926,17 @@
   }
 
   function bindCanvas() {
-    canvas.addEventListener("pointermove", function (event) {
+    window.addEventListener("pointermove", function (event) {
       if (!isOn()) return;
       var spot = pickElement(event);
-      canvas.classList.toggle("is-link", !!(spot && spot.el && spot.el.closest("a[href], button")));
+      root.classList.toggle("fly-link", !!(spot && spot.el && spot.el.closest("a[href], button")));
     });
-    canvas.addEventListener("click", function (event) {
+    document.addEventListener("click", function (event) {
       if (!isOn()) return;
+      if (event.target.closest && event.target.closest("header, .fly-ui, .fly-reenter, .fly-status")) return;
       var spot = pickElement(event);
       if (spot && spot.el) activate(spot.el, event);
     });
-    canvas.addEventListener("auxclick", function (event) {
-      if (!isOn() || event.button !== 1) return;
-      var spot = pickElement(event);
-      if (spot && spot.el) {
-        event.preventDefault();
-        activate(spot.el, event);
-      }
-    });
-    var touchY = null;
-    var velocity = 0;
-    var inertia = 0;
-    canvas.addEventListener("touchstart", function (event) {
-      if (event.touches.length !== 1) return;
-      touchY = event.touches[0].clientY;
-      velocity = 0;
-      if (inertia) cancelAnimationFrame(inertia);
-    }, { passive: true });
-    canvas.addEventListener("touchmove", function (event) {
-      if (touchY == null || event.touches.length !== 1) return;
-      var y = event.touches[0].clientY;
-      var dy = touchY - y;
-      touchY = y;
-      velocity = dy;
-      window.scrollBy(0, dy);
-      event.preventDefault();
-    }, { passive: false });
-    function coast() {
-      velocity *= 0.92;
-      if (Math.abs(velocity) < 0.4) return;
-      window.scrollBy(0, velocity);
-      inertia = requestAnimationFrame(coast);
-    }
-    canvas.addEventListener("touchend", function () {
-      touchY = null;
-      if (Math.abs(velocity) > 1.5) inertia = requestAnimationFrame(coast);
-    });
-    canvas.addEventListener("wheel", function (event) {
-      if (!isOn()) return;
-      if (event.ctrlKey || event.metaKey) return;
-      var dy = event.deltaY;
-      if (event.deltaMode === 1) dy *= 16;
-      if (event.deltaMode === 2) dy *= window.innerHeight;
-      window.scrollBy(0, dy);
-      event.preventDefault();
-    }, { passive: false });
   }
 
   function onScroll() {
@@ -1052,7 +1051,7 @@
     titleGroup.add(tec);
     titleGroup.add(customs);
     titleGroup.userData.total = total;
-    titleGroup.userData.doc = 0.012;
+    titleGroup.userData.doc = 0.045;
     fitTitle();
     scene.add(titleGroup);
     placeTitle();
@@ -1126,6 +1125,7 @@
 
   function enter() {
     if (blocked || !renderer) return;
+    syncSpacer();
     setMode("on");
     storePref("on");
     target = progress();
@@ -1135,7 +1135,7 @@
       paint();
       kick();
     });
-    if (!monitorFrom) monitorFrom = performance.now() + 1200;
+    if (!monitorFrom) monitorFrom = performance.now() + 2000;
   }
 
   function hardOff() {
@@ -1233,6 +1233,10 @@
     injectStyle();
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onResize);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", onResize);
+      window.visualViewport.addEventListener("scroll", onResize);
+    }
     window.addEventListener("keydown", function (event) {
       if (event.key === "Escape" && isOn()) {
         event.preventDefault();
