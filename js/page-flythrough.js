@@ -398,12 +398,12 @@
     return tex;
   }
 
-  // s=0 is the near lip (bottom of the screen). The sheet lies on the floor,
-  // then the far end bends up into a nearly vertical wall.
+  // s=0 is the near lip. The floor runs away and narrows, then bends up
+  // into a vertical wall whose sides stay parallel.
   function surface(s, xn) {
-    var zNear = 0.6;
-    var zBend = -8;
-    var flat = 0.64;
+    var zNear = 2.4;
+    var zBend = -1.2;
+    var flat = 0.62;
     var y = 0;
     var z;
     if (s <= flat) {
@@ -411,26 +411,76 @@
       z = zNear + u * (zBend - zNear);
     } else {
       var k = (s - flat) / (1 - flat);
-      var eased = k * k * (3 - 2 * k);
-      var a = eased * Math.PI * 0.46;
-      var radius = 4.6;
+      var eased = Math.pow(k, 0.65);
+      var radius = 5;
+      var a = eased * Math.PI * 0.5;
       y = radius * (1 - Math.cos(a));
       z = zBend - radius * Math.sin(a);
     }
     return { x: (xn - 0.5) * ROAD.width, y: y, z: z };
   }
 
+  var arcSamples = null;
+  var ARC_N = 256;
+  var sheetArc = 1;
+
+  // Distance along the centerline, so a page pixel covers the same length
+  // on the floor, the bend, and the wall.
+  function rebuildArcTable() {
+    arcSamples = new Float64Array(ARC_N + 1);
+    var prev = surface(0, 0.5);
+    var acc = 0;
+    var i, s, p;
+    arcSamples[0] = 0;
+    for (i = 1; i <= ARC_N; i++) {
+      s = i / ARC_N;
+      p = surface(s, 0.5);
+      acc += Math.hypot(p.x - prev.x, p.y - prev.y, p.z - prev.z);
+      arcSamples[i] = acc;
+      prev = p;
+    }
+    sheetArc = acc || 1;
+  }
+
+  function surfaceSForArcFrac(u) {
+    if (!arcSamples) return Math.min(1, Math.max(0, u));
+    var target = Math.min(1, Math.max(0, u)) * sheetArc;
+    var lo = 0;
+    var hi = ARC_N;
+    var mid;
+    while (lo < hi) {
+      mid = (lo + hi) >> 1;
+      if (arcSamples[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo === 0) return 0;
+    var a0 = arcSamples[lo - 1];
+    var a1 = arcSamples[lo];
+    var t = (target - a0) / Math.max(1e-8, a1 - a0);
+    return ((lo - 1) + Math.min(1, Math.max(0, t))) / ARC_N;
+  }
+
+  function arcFracForS(s) {
+    if (!arcSamples) return Math.min(1, Math.max(0, s));
+    var x = Math.min(1, Math.max(0, s)) * ARC_N;
+    var i = Math.floor(x);
+    if (i >= ARC_N) return 1;
+    var t = x - i;
+    return (arcSamples[i] + (arcSamples[i + 1] - arcSamples[i]) * t) / sheetArc;
+  }
+
   function fitSheetWidth() {
     if (!camera) return;
-    var sample = surface(0.42, 0.5);
-    var dx = sample.x - camera.position.x;
-    var dy = sample.y - camera.position.y;
-    var dz = sample.z - camera.position.z;
-    var dist = Math.max(1, Math.sqrt(dx * dx + dy * dy + dz * dz));
+    var sample = surface(0.08, 0.5);
+    camera.getWorldDirection(scratch.look);
+    var depth = scratch.look.x * (sample.x - camera.position.x) +
+      scratch.look.y * (sample.y - camera.position.y) +
+      scratch.look.z * (sample.z - camera.position.z);
+    depth = Math.max(0.35, depth);
     var vFov = camera.fov * Math.PI / 180;
     var hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(0.34, camera.aspect));
-    var margin = mobileLayout() ? 0.9 : 0.96;
-    ROAD.width = 2 * dist * Math.tan(hFov / 2) * margin;
+    // The near lip fills the screen width. Perspective narrows the rest.
+    ROAD.width = 2 * depth * Math.tan(hFov / 2) * 1.08;
   }
 
   function refillPositions() {
@@ -462,6 +512,11 @@
       scene.remove(mesh);
     });
     pageMeshes = [];
+    if (sheet && sheet.deck) {
+      scene.remove(sheet.deck);
+      sheet.deck.geometry.dispose();
+      sheet.deck.material.dispose();
+    }
     if (sheet && sheet.rim) {
       scene.remove(sheet.rim);
       sheet.rim.geometry.dispose();
@@ -478,10 +533,11 @@
     var cols = segX + 1;
     var count = rows * cols;
     var posArr = new Float32Array(count * 3);
+    rebuildArcTable();
     var rowS = new Float32Array(rows);
     var i, y, x, s, p, vi;
     for (y = 0; y <= segS; y++) {
-      s = y / segS;
+      s = surfaceSForArcFrac(y / segS);
       rowS[y] = s;
       for (x = 0; x <= segX; x++) {
         p = surface(s, x / segX);
@@ -493,7 +549,25 @@
     }
     var posAttr = new THREE.BufferAttribute(posArr, 3);
     var maxIndex = segS * segX * 6;
-    sheet = { segS: segS, segX: segX, cols: cols, rowS: rowS, pos: posAttr, slices: [] };
+    var deck = new THREE.BufferGeometry();
+    deck.setAttribute("position", posAttr);
+    var deckIndex = [];
+    for (y = 0; y < segS; y++) {
+      for (x = 0; x < segX; x++) {
+        var a = y * cols + x;
+        deckIndex.push(a, a + 1, a + cols, a + 1, a + cols + 1, a + cols);
+      }
+    }
+    deck.setIndex(deckIndex);
+    var deckMesh = new THREE.Mesh(deck, new THREE.MeshBasicMaterial({
+      color: 0x14161c,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      fog: false
+    }));
+    deckMesh.renderOrder = 1;
+    scene.add(deckMesh);
+    sheet = { segS: segS, segX: segX, cols: cols, rowS: rowS, pos: posAttr, slices: [], deck: deckMesh };
 
     slices.forEach(function (slice) {
       var h = slice.canvas.height || 1;
@@ -507,7 +581,10 @@
         map: makeTexture(slice.canvas),
         side: THREE.DoubleSide,
         toneMapped: false,
-        fog: false
+        fog: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
       });
       var mesh = new THREE.Mesh(geo, mat);
       mesh.userData = {
@@ -516,6 +593,7 @@
         vTop: 1 - (slice.bleedTop || 0) / h,
         vBot: (slice.bleedBot || 0) / h
       };
+      mesh.renderOrder = 2;
       scene.add(mesh);
       pageMeshes.push(mesh);
       sheet.slices.push(mesh);
@@ -525,17 +603,25 @@
   }
 
   function updateWindow() {
-    // One section fills the sheet: its top is on the wall, its body is on
-    // the floor. Scrolling carries that section up the wall and brings the
-    // next one in at the bottom. At the end, the last section is on the floor.
-    view.span = mobileLayout() ? 0.18 : 0.22;
+    // The top of the wall is above the screen. 0.70 is the arc fraction
+    // that lands on the visible wall, just under the header.
+    var uOrigin = 0.7;
+    var contentArc = sheetArc * uOrigin;
+    var span = 0.12;
+    if (ROAD.width && cssW && cssH) {
+      span = contentArc * cssW / (cssH * ROAD.width);
+    }
+    view.span = Math.min(0.9, Math.max(0.04, span));
+    view.uOrigin = uOrigin;
     view.anchor = Math.min(1, Math.max(0, current));
-    // The last scroll leaves the end of the page on the visible floor,
-    // not past the near lip.
-    var lip = 0.24;
-    var nearEnd = 1 + lip * view.span;
-    view.near = view.span + view.anchor * (nearEnd - view.span);
-    view.far = view.near - view.span;
+    // u=0 is the near lip. At rest, doc 0 sits on the visible wall and the
+    // opening of the page runs down the bend onto the near floor.
+    var docAt = function (u) {
+      return view.span * (uOrigin - u) / uOrigin;
+    };
+    var shift = view.anchor * (1 - docAt(0.18));
+    view.near = docAt(0) + shift;
+    view.far = docAt(1) + shift;
     view.sRead = 0;
   }
 
@@ -587,13 +673,14 @@
   }
 
   function docAtS(s) {
-    return view.near - s * (view.near - view.far);
+    var u = arcFracForS(s);
+    return view.near - u * (view.near - view.far);
   }
 
   function sAtDoc(docT) {
     var span = view.near - view.far;
     if (!span) return -1;
-    return (view.near - docT) / span;
+    return surfaceSForArcFrac((view.near - docT) / span);
   }
 
   function addVoid() {
@@ -713,7 +800,7 @@
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.setClearColor(0x07080c, 1);
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(52, 1, 0.08, 120);
+    camera = new THREE.PerspectiveCamera(64, 1, 0.05, 80);
     camera.up.set(0, 1, 0);
     aimCamera();
     raycaster = new THREE.Raycaster();
@@ -738,8 +825,8 @@
   }
 
   function aimCamera() {
-    camera.position.set(0, 10, 1.6);
-    camera.lookAt(0, -1.4, -8);
+    camera.position.set(0, 3.6, 3.4);
+    camera.lookAt(0, 0.2, -1.2);
   }
 
   function maxScroll() {
@@ -1029,13 +1116,16 @@
       emissiveIntensity: 0.08
     }));
     mesh.userData.width = box.max.x - box.min.x;
+    mesh.userData.height = box.max.y - box.min.y;
     mesh.raycast = function () {};
     return mesh;
   }
 
   function fitTitle() {
     if (!titleGroup || !titleGroup.userData.total) return;
-    titleGroup.scale.setScalar((ROAD.width * 0.58) / titleGroup.userData.total);
+    var scale = (ROAD.width * 0.7) / titleGroup.userData.total;
+    titleGroup.scale.setScalar(scale);
+    titleGroup.userData.worldH = (titleGroup.userData.cap || 0.7) * scale;
   }
 
   function buildTitle() {
@@ -1051,7 +1141,8 @@
     titleGroup.add(tec);
     titleGroup.add(customs);
     titleGroup.userData.total = total;
-    titleGroup.userData.doc = 0.045;
+    titleGroup.userData.cap = Math.max(tec.userData.height || 0, customs.userData.height || 0);
+    titleGroup.userData.doc = 0;
     fitTitle();
     scene.add(titleGroup);
     placeTitle();
@@ -1059,7 +1150,8 @@
 
   function placeTitle() {
     if (!titleGroup) return;
-    var s = sAtDoc(titleGroup.userData.doc);
+    // Just before the hero, on the visible wall, clear of the heading.
+    var s = sAtDoc(-0.07 * (view.span || 0.1));
     if (s < -0.02 || s > 1.05) {
       titleGroup.visible = false;
       return;
